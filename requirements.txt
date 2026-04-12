@@ -1,0 +1,31 @@
+# AGC 项目依赖
+# 基于 omnicolpress conda 环境整理，仅保留项目运行必须的库
+# Python 版本: 3.11.x
+#
+# PyTorch 安装 (CUDA 12.6，与 omnicolpress 环境匹配):
+#   pip install torch==2.9.0+cu126 torchvision==0.24.0+cu126 --index-url https://download.pytorch.org/whl/cu126
+#
+# 其余依赖:
+#   pip install -r requirements.txt
+
+# ── 深度学习框架 ───────────────────────────────
+torch==2.9.0+cu126
+torchvision==0.24.0+cu126
+
+# ── 预训练模型 / 分词器 ────────────────────────
+transformers==5.4.0
+tokenizers==0.22.2
+safetensors==0.7.0
+huggingface_hub==1.8.0
+
+# ── 数值计算 ────────────────────────────────────
+numpy==2.0.2
+
+# ── 图像处理 (用于 data/extract_features.py 视频抽帧) ──
+Pillow==12.2.0
+opencv-python>=4.8.0   # omnicolpress 中未预装，需单独安装
+
+# ── 工具库 ──────────────────────────────────────
+tqdm==4.67.3
+PyYAML==6.0.3
+filelock==3.25.2
