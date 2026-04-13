@@ -90,8 +90,8 @@ def extract_and_save(video_dir, output_dir, model_name, num_frames=12, device="c
         # 投影到 CLIP 共享空间 (512-dim)
         projected = model.visual_projection(hidden)  # (F, 50, 512)
 
-        # 展平为 (F*50, 512)
-        features = projected.reshape(-1, projected.size(-1))  # (n, h)
+        # 保存为三维 (F, 50, 512) 保留帧结构信息，用于后续时间编码
+        features = projected  # (F, 50, 512)
 
         # 保存为 float16 节省空间
         torch.save(features.cpu().half(), output_path)

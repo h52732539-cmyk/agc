@@ -6,18 +6,29 @@ AGC（ Adaptive Granularity Clustering / Pseudo-Query）的核心目标是完成
 
 ## 1. 核心架构流 (Overall Pipeline Architecture)
 
-整个前向传播划分为两个主要阶段：
+整个前向传播划分为三个主要阶段：
 
-### 1.1 Phase A: 条件化伪查询生成与交叉注意力聚合 (Conditioned Pseudo-Query Generation & Cross-Attention Aggregation)
+### 1.1 Phase T: 时间编码注入 (Temporal Encoding Injection)
 
-1. 通过 Attention Pooling 将输入视频帧聚合为全局摘要 $\bar{x}$，加到**可学习元查询 (Meta-Queries)** $M$ 上进行条件化：$\tilde{M} = M + \bar{x}$。
+预提取的视频特征以帧结构化的形式 $(B, F, P, h)$ 进入模型，其中 $F$ 为帧数、$P$ 为每帧 Patch 数。由于 CLIP ViT 的单帧特征提取不包含任何跨帧时序信息，**时间编码模块**在 Q-Former 之前为特征注入帧位置信号，使模型能够区分时序顺序。
+
+支持三种模式：
+- **none**：不添加时间编码，与旧版行为一致
+- **learnable**（默认）：可学习时间嵌入，每帧位置一个 embedding，广播到所有 Patch
+- **seqTransf**：时间 Transformer 编码器，通过帧间自注意力建模时序关系
+
+时间编码后，特征展平为 $(B, F \times P, h)$ 送入 Phase A 的 Q-Former。
+
+### 1.2 Phase A: 条件化伪查询生成与交叉注意力聚合 (Conditioned Pseudo-Query Generation & Cross-Attention Aggregation)
+
+1. 通过 Attention Pooling 将（已注入时间编码的）视频 Token 聚合为全局摘要 $\bar{x}$，加到**可学习元查询 (Meta-Queries)** $M$ 上进行条件化：$\tilde{M} = M + \bar{x}$。
 2. 条件化查询 $\tilde{M}$ 经过 $L$ 层 **QFormerBlock** 进行深度信息聚合。每层包含：
    - **Self-Attention**：伪查询间相互交互，促进多样性
    - **Cross-Attention**：Q=伪查询，K=V=视频帧特征，从视频中提取细粒度信息
    - **FFN + LayerNorm**
 3. 输出 $Z_\Psi \in \mathbb{R}^{m \times h}$，直接作为该视频的 $m$ 个连续多向量表示 $C$。
 
-### 1.2 Phase B: Late Interaction 与损失优化 (MaxSim & Loss)
+### 1.3 Phase B: Late Interaction 与损失优化 (MaxSim & Loss)
 
 通过冻结的 CLIP Text Encoder 获取文本 Token 特征 $T \in \mathbb{R}^{L \times h}$。视频表示 $C$ 与 $T$ 进行 MaxSim 匹配（每个文本词元找最相似的视频伪查询），计算跨模态 InfoNCE 损失，配合**注意力多样性损失 $\mathcal{L}_{attn\_div}$** 保证伪查询关注视频的不同位置。
 
@@ -25,23 +36,27 @@ AGC（ Adaptive Granularity Clustering / Pseudo-Query）的核心目标是完成
 
 ## 2. 模块职责解析 (Module Responsibilities)
 
-### 2.1 AGC/models/agc_module.py (模型网络层)
+### 2.1 AGC/models/temporal.py (时间编码模块)
+*   **核心组件**：`LearnableTemporalEmbedding`, `TemporalTransformerBlock`, `TemporalTransformer`, `build_temporal_encoder` 工厂函数。
+*   **主要职责**：在 Q-Former 之前为帧结构化的 Patch-level 视频特征注入时序位置信号。通过 `build_temporal_encoder()` 根据配置选择具体的编码方式（`learnable` / `seqTransf` / `none`）。
+
+### 2.2 AGC/models/agc_module.py (模型网络层)
 *   **核心组件**：`AttentionPool`, `QFormerBlock`, `PseudoQueryGenerator`, `AGCModel` 主体。
 *   **主要职责**：承载条件化元查询生成 → 多层 Q-Former 交叉注意力聚合的完整流程。维护可学习的元查询 $M$ 和 Q-Former 各层参数。输出压缩后的视频表示 $c$ 和辅助信息 `aux`。
 
-### 2.2 AGC/models/clip_encoder.py (文本侧处理)
+### 2.3 AGC/models/clip_encoder.py (文本侧处理)
 *   **主要职责**：引入并**完全冻结**预训练的 CLIP Text Encoder。
 *   **说明**：主要提供 Token 级特征 `encode_tokens`，保留文本细粒度语义以执行多对多 MaxSim 比对。
 
-### 2.3 AGC/models/losses.py (算分与损失项)
+### 2.4 AGC/models/losses.py (算分与损失项)
 *   **`max_sim_scores`**：利用 ColBERT 思想，将文本中的每一个有效词元去寻找对应匹配度最高的视频伪查询表示（Max），随后求和得到总分，形成匹配矩阵。
 *   **`info_nce_loss`**：核心主损失。对称的跨模态 InfoNCE 损失。
 *   **`attention_diversity_loss`**：注意力多样性损失，约束 Q-Former 最后一层交叉注意力权重矩阵 $A$，强制 $m$ 个伪查询关注视频的不同帧/位置，从而避免全局坍缩。
 
-### 2.4 AGC/monitor.py (动态健康诊断系统)
+### 2.5 AGC/monitor.py (动态健康诊断系统)
 *   **主要职责**：保留为兼容工具。训练循环中监控两个指标：伪查询输出特征的余弦相似度（检测全局坍缩）和交叉注意力权重重叠度（检测注意力是否分散）。
 
-### 2.5 AGC/train.py & AGC/evaluate.py (全管线生命周期)
+### 2.6 AGC/train.py & AGC/evaluate.py (全管线生命周期)
 *   **Train API (`AGC/train.py`)**：实现模型状态恢复 (Checkpoint)，执行 AMP 梯度缩放，定期监控伪查询多样性（输出特征余弦相似度 + 注意力权重重叠度），定期触发失效分析。
 *   **Evaluate API (`AGC/evaluate.py`)**：利用 `precompute_video_representations` 将验证集/测试集视频**离线批处理预先特征化压缩**，然后按文本进行分批快速计算 R@1、R@5、R@10、MdR 和 MnR 等检索核心性能指标。
 
@@ -49,13 +64,14 @@ AGC（ Adaptive Granularity Clustering / Pseudo-Query）的核心目标是完成
 
 ## 3. 核心交互流图景 (Interaction Flow)
 
-1. **数据抓取**：`Dataset/Dataloader` 泵出预训练视觉帧矩阵 $X$ 和文本 Captions。
+1. **数据抓取**：`Dataset/Dataloader` 泵出预训练视觉帧矩阵 $X \in \mathbb{R}^{B \times F \times P \times h}$ 和文本 Captions，以及帧级掩码 $\text{frame\_mask} \in \{0,1\}^{B \times F}$。
 2. **文本编码**：文本通过被冻结的 `CLIP` 文本编码器处理为 Tokens 序列，全程挂起无需梯度计算。
-3. **视频特征压缩**：$X$ 序列送入 `AGCModel`，经过：
+3. **时间编码注入**：帧结构化特征 $(B, F, P, h)$ 经时间编码模块注入时序位置信息后，展平为 $(B, F \times P, h)$。
+4. **视频特征压缩**：展平后的时序增强特征序列送入 `AGCModel`，经过：
    * **注意力池化 + 元查询条件化 (Conditioning)**
    * **多层 Q-Former 交叉注意力聚合 (Cross-Attention Aggregation)**
-4. **精细匹配**：生成的 $m$ 个连续视频表示 $C$ 与文本 Tokens 序列进入 `Losses::MaxSim`，计算序列与序列间的相似度，生成匹配打分矩阵。
-5. **反向传播**：对比学习损失 `InfoNCE` 与注意力多样性损失 $\mathcal{L}_{attn\_div}$ 进行反向传播，更新 Q-Former 各层参数和可学习的元查询，以此循环直至收敛。
+5. **精细匹配**：生成的 $m$ 个连续视频表示 $C$ 与文本 Tokens 序列进入 `Losses::MaxSim`，计算序列与序列间的相似度，生成匹配打分矩阵。
+6. **反向传播**：对比学习损失 `InfoNCE` 与注意力多样性损失 $\mathcal{L}_{attn\_div}$ 进行反向传播，更新时间编码模块、Q-Former 各层参数和可学习的元查询，以此循环直至收敛。
 
 ---
 
@@ -64,9 +80,54 @@ AGC（ Adaptive Granularity Clustering / Pseudo-Query）的核心目标是完成
 以下是 Q-Former 范式 AGC 架构全管道的完整数学公式推导。
 
 ### **符号定义**
-*   $X \in \mathbb{R}^{n \times h}$: 视频帧提取的稠密特征（$n$ 为帧/Patch数量，$h$ 为特征维度）。
+*   $X \in \mathbb{R}^{F \times P \times h}$: 视频帧提取的稠密特征（$F$ 为帧数，$P$ 为每帧 Patch 数，$h$ 为特征维度）。帧结构化形式保留了时间维度。
+*   $n = F \times P$: 展平后的总 Token 数。
 *   $TEXT$: 输入的自然语言文本描述。
 *   $M \in \mathbb{R}^{m \times h}$: **可学习的元查询 (Meta-Queries)**，$m$ 为伪查询数量（如32）。
+
+---
+
+### **Phase T: 时间编码注入 (Temporal Encoding)**
+
+在 Q-Former 处理之前，为帧结构化特征 $X \in \mathbb{R}^{F \times P \times h}$ 注入时间位置信息。
+
+#### 方式 1: 可学习时间嵌入 (Learnable Temporal Embedding)
+
+定义帧位置嵌入表 $E_{pos} \in \mathbb{R}^{F_{max} \times h}$（参数可学习，初始化 $\mathcal{N}(0, 0.02)$），对每帧广播加到其所有 Patch 上：
+$$ X'_{f,p} = X_{f,p} + E_{pos}[f] \quad \forall f \in [1,F],\, p \in [1,P] $$
+
+该方式参考 CLIP4Clip 和 X-CLIP 的 `frame_position_embeddings`，代价极低（仅 $F_{max} \times h$ 个参数），且不改变特征维度。
+
+#### 方式 2: 时间 Transformer 编码器 (Temporal Transformer / seqTransf)
+
+参考 Cap4Video 和 CLIP4Clip 的 seqTransf 模块，分五步进行：
+
+**Step 1: 帧级空间平均池化**  
+将每帧的所有 Patch 做均值池化，蒸馏出帧级摘要：
+$$ \bar{x}_f = \frac{1}{P} \sum_{p=1}^P X_{f,p} \quad (\bar{x} \in \mathbb{R}^{F \times h}) $$
+
+**Step 2: 帧位置嵌入**  
+加可学习位置嵌入 $E_{pos} \in \mathbb{R}^{F_{max} \times h}$：
+$$ \hat{x}_f = \bar{x}_f + E_{pos}[f] $$
+
+**Step 3: 多层 Transformer 编码帧间关系**  
+将 $\hat{x} \in \mathbb{R}^{F \times h}$ 通过 $L_t$ 层 Transformer Block，每层执行标准的 Self-Attention + FFN + LayerNorm：
+$$ \hat{x}^{(0)} = \hat{x} $$
+$$ \hat{x}^{(l)} = \text{TransformerBlock}^{(l)}(\hat{x}^{(l-1)}) \quad l = 1, \dots, L_t $$
+$$ \hat{x}' = \text{LayerNorm}(\hat{x}^{(L_t)}) $$
+
+**Step 4: 残差连接 (CLIP4Clip 风格)**  
+$$ \hat{x}'' = \hat{x}' + \hat{x} $$
+
+**Step 5: 广播回 Patch 维度**  
+将帧级时间增强信号加回到每个 Patch：
+$$ X'_{f,p} = X_{f,p} + \hat{x}''_f \quad \forall p \in [1,P] $$
+
+> **设计选择**：与 CLIP4Clip 仅操作帧级 CLS Token 不同，本模块操作 Patch 均值后广播回所有 Patch，兼容 Patch-level 细粒度特征。残差连接确保时间 Transformer 学到的是**增量信号**，不会破坏预训练 CLIP 视觉特征空间。
+
+#### 展平
+
+时间编码后，帧结构化特征 $X' \in \mathbb{R}^{F \times P \times h}$ 展平为 $X_{flat} \in \mathbb{R}^{n \times h}$（$n = F \times P$），送入后续 Phase A。
 
 ---
 
@@ -74,10 +135,10 @@ AGC（ Adaptive Granularity Clustering / Pseudo-Query）的核心目标是完成
 
 #### Step 1: 视频注意力池化 (Attention Pooling)
 
-定义一个可学习的池化查询向量 $q_{pool} \in \mathbb{R}^h$，计算每个视频帧 $X_i$ 的注意力权重：
-$$ a_i = \frac{\exp(q_{pool}^\top X_i / \sqrt{h})}{\sum_{j=1}^n \exp(q_{pool}^\top X_j / \sqrt{h})} $$
+定义一个可学习的池化查询向量 $q_{pool} \in \mathbb{R}^h$，对展平后的时序增强特征 $X_{flat} \in \mathbb{R}^{n \times h}$ 计算每个 Token 的注意力权重：
+$$ a_i = \frac{\exp(q_{pool}^\top X_{flat,i} / \sqrt{h})}{\sum_{j=1}^n \exp(q_{pool}^\top X_{flat,j} / \sqrt{h})} $$
 得到**视频全局摘要** $\bar{x} \in \mathbb{R}^h$:
-$$ \bar{x} = \sum_{i=1}^n a_i X_i $$
+$$ \bar{x} = \sum_{i=1}^n a_i X_{flat,i} $$
 
 #### Step 2: 元查询条件化 (Conditioning)
 
@@ -86,7 +147,7 @@ $$ \tilde{M} = M + \bar{x} \quad (\tilde{M} \in \mathbb{R}^{m \times h}) $$
 
 #### Step 3: 多层 Q-Former 交叉注意力聚合
 
-初始化 $Q^{(0)} = \tilde{M}$，对视频帧 $X$ 进行归一化得到 $\hat{X} = \text{LayerNorm}(X)$。
+初始化 $Q^{(0)} = \tilde{M}$，对时序增强后的视频 Token $X_{flat}$ 进行归一化得到 $\hat{X} = \text{LayerNorm}(X_{flat})$。
 
 对 $l = 1, 2, \dots, L$ 层，每层执行：
 
@@ -126,3 +187,5 @@ $$ \mathcal{L}_{attn\_div} = \frac{1}{B} \sum_{b=1}^B \left\| A_b A_b^\top - I_m
 
 #### 4. 总体目标
 $$ \mathcal{L}_{Total} = \mathcal{L}_{NCE} + \beta_{attn\_div} \cdot \mathcal{L}_{attn\_div} $$
+
+可训练参数包括：时间编码模块 $\theta_{T}$（`learnable`: 嵌入表 $E_{pos}$；`seqTransf`: 嵌入表 $E_{pos}$ + Transformer 各层参数）、Q-Former 各层权重、可学习元查询 $M$、注意力池化查询 $q_{pool}$、温度标量 $\gamma$。CLIP Text Encoder 全程冻结。

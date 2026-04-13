@@ -82,13 +82,14 @@ def validate(model, text_encoder, val_loader, device, cfg):
 
     use_amp = cfg["training"]["fp16"] and device != "cpu"
 
-    for video_ids, captions, features, mask in val_loader:
-        features = features.to(device)
+    for video_ids, captions, features, frame_mask in val_loader:
+        features = features.to(device)      # (B, F, P, h)
+        frame_mask = frame_mask.to(device)   # (B, F)
 
         text_tokens, text_mask = text_encoder.encode_tokens(captions, device=device)
 
         with autocast("cuda", enabled=use_amp):
-            c, aux = model(features)
+            c, aux = model(features, frame_mask=frame_mask)
             scores = max_sim_scores(c, text_tokens, text_mask)
             logit_scale_max = cfg.get("loss", {}).get("logit_scale_max", 100.0)
             scores = scores * model.logit_scale.exp().clamp(max=logit_scale_max)
@@ -277,6 +278,14 @@ def main():
     # AGC 模型
     agc_cfg = cfg["agc"]
     loss_cfg = cfg["loss"]
+    temporal_cfg = {
+        "feature_dim": cfg["encoder"]["feature_dim"],
+        "max_frames": agc_cfg.get("max_frames", 12),
+        "temporal_transformer_layers": agc_cfg.get("temporal_transformer_layers", 2),
+        "temporal_transformer_heads": agc_cfg.get("temporal_transformer_heads", 8),
+        "temporal_transformer_ffn_dim": agc_cfg.get("temporal_transformer_ffn_dim", 2048),
+        "dropout": agc_cfg["dropout"],
+    }
     model = AGCModel(
         feature_dim=cfg["encoder"]["feature_dim"],
         num_pseudo_queries=agc_cfg["num_pseudo_queries"],
@@ -286,6 +295,8 @@ def main():
         dropout=agc_cfg["dropout"],
         pool_type=agc_cfg["pool_type"],
         temperature_init=loss_cfg["temperature_init"],
+        temporal_encoding=agc_cfg.get("temporal_encoding", "none"),
+        temporal_cfg=temporal_cfg,
     ).to(device)
 
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -346,16 +357,17 @@ def main():
         train_steps = 0
 
         pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{cfg['training']['epochs']}")
-        for video_ids, captions, features, mask in pbar:
-            features = features.to(device)
+        for video_ids, captions, features, frame_mask in pbar:
+            features = features.to(device)      # (B, F, P, h)
+            frame_mask = frame_mask.to(device)   # (B, F)
 
             # 文本编码 (冻结)
             with torch.no_grad():
                 text_tokens, text_mask = text_encoder.encode_tokens(captions, device=device)
 
             with autocast("cuda", enabled=use_amp):
-                # Q-Former 前向
-                c, aux = model(features)
+                # Q-Former 前向 (含时间编码)
+                c, aux = model(features, frame_mask=frame_mask)
 
                 # MaxSim 打分
                 scores = max_sim_scores(c, text_tokens, text_mask)

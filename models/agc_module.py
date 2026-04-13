@@ -2,6 +2,7 @@
 AGC 核心模块: Q-Former 范式的伪查询视频表示压缩管线。
 
 架构概览:
+  0. (新增) 时间编码: 对 (B, F, P, h) 帧结构化特征注入时序位置信息
   1. 条件化元查询: M̃ = M + AttentionPool(X)
   2. 多层 Q-Former 交叉注意力: 伪查询从视频帧中直接聚合信息
   3. 输出 m 个连续表征作为视频的 multi-vector 表示, 送入 MaxSim 检索
@@ -12,6 +13,8 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from models.temporal import build_temporal_encoder
 
 
 # ─────────────── 基础组件 ───────────────
@@ -198,6 +201,8 @@ class AGCModel(nn.Module):
     """
     AGC 模型 (Q-Former 范式): 条件化元查询通过多层交叉注意力直接聚合视频帧特征,
     输出 m 个连续表征作为视频的 multi-vector 表示。
+
+    支持时间编码: 在 Q-Former 前对帧结构化特征 (B, F, P, h) 注入时序信息。
     """
 
     def __init__(
@@ -210,12 +215,23 @@ class AGCModel(nn.Module):
         dropout: float = 0.1,
         pool_type: str = "attention",
         temperature_init: float = 0.07,
+        # 时间编码配置
+        temporal_encoding: str = "none",
+        temporal_cfg: dict = None,
         # 以下参数保留用于兼容旧配置加载，实际不使用
         codebook_size: int = 128,
         num_encoder_layers: int = 4,
         lambda_init: float = 0.1,
     ):
         super().__init__()
+
+        # 时间编码模块
+        if temporal_cfg is None:
+            temporal_cfg = {}
+        temporal_cfg.setdefault("feature_dim", feature_dim)
+        temporal_cfg.setdefault("dropout", dropout)
+        self.temporal_encoding_type = temporal_encoding
+        self.temporal_encoder = build_temporal_encoder(temporal_encoding, temporal_cfg)
 
         # Q-Former 伪查询生成器
         self.pq_generator = PseudoQueryGenerator(
@@ -231,16 +247,34 @@ class AGCModel(nn.Module):
         # InfoNCE 可学习温度 (log scale, 保证正数)
         self.logit_scale = nn.Parameter(torch.log(torch.tensor(1.0 / temperature_init)))
 
-    def forward(self, video_tokens: torch.Tensor):
+    def forward(self, video_features: torch.Tensor, frame_mask: torch.Tensor = None):
         """
-        前向传播: 条件化元查询 → Q-Former 交叉注意力聚合 → multi-vector 视频表示。
+        前向传播: (可选) 时间编码 → 展平 → 条件化元查询 → Q-Former 交叉注意力聚合 → multi-vector 视频表示。
 
         Args:
-            video_tokens: (B, n, h) — 预提取 CLIP 视觉特征
+            video_features: (B, F, P, h) — 帧结构化特征 (新格式)
+                            或 (B, n, h) — 打平的 token 序列 (兼容旧格式, temporal_encoding 须为 none)
+            frame_mask: (B, F) — 帧级掩码, 1=valid, 0=pad (仅新格式使用)
         Returns:
             c: (B, m, h) — 压缩后视频表示
             aux: dict — 中间结果（用于监控）
         """
+        if video_features.dim() == 4:
+            # 新格式: (B, F, P, h)
+            B, F_frames, P, h = video_features.shape
+
+            # 时间编码注入
+            if self.temporal_encoder is not None:
+                video_features = self.temporal_encoder(video_features, frame_mask)
+
+            # 展平为 (B, F*P, h) 送入 Q-Former
+            video_tokens = video_features.reshape(B, F_frames * P, h)
+        elif video_features.dim() == 3:
+            # 旧格式兼容: (B, n, h) 直接使用
+            video_tokens = video_features
+        else:
+            raise ValueError(f"Unexpected video_features dim: {video_features.dim()}")
+
         # Q-Former 生成伪查询表示
         Z_Psi, last_attn_weights = self.pq_generator(video_tokens)  # (B, m, h), (B, m, n)
 
@@ -254,10 +288,10 @@ class AGCModel(nn.Module):
 
         return c, aux
 
-    def encode_video(self, video_tokens: torch.Tensor):
+    def encode_video(self, video_features: torch.Tensor, frame_mask: torch.Tensor = None):
         """推理用: 编码视频为压缩表示 (不需要注意力权重)。"""
         with torch.no_grad():
-            c, _ = self.forward(video_tokens)
+            c, _ = self.forward(video_features, frame_mask=frame_mask)
         return c
 
 

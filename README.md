@@ -24,7 +24,13 @@
 ## 架构概览
 
 ```
-视频帧特征 X (n×h)
+视频帧特征 X (F×P×h)       ← F帧, P=50 patches/帧, h=512
+       │
+       ▼
+  时间编码 (Temporal Encoding)  ← 可学习嵌入 / 时间Transformer / none
+       │
+       ▼
+  展平为 (F×P, h)
        │
        ▼
   AttentionPool ──→ 全局摘要 x̄ (h)
@@ -49,6 +55,7 @@
 
 | 组件 | 作用 |
 |------|------|
+| `TemporalEncoding` | 为 patch-level 特征注入帧级时序位置信息，支持可学习嵌入或时间 Transformer |
 | `AttentionPool` | 将变长视频帧序列聚合为单一全局摘要，用于条件化元查询 |
 | `QFormerBlock` | Self-Attn 维持伪查询多样性；Cross-Attn 从视频帧提取细粒度信息 |
 | `MaxSim` | ColBERT 思想：每个文本 Token 找最相似的视频伪查询后求和得总分 |
@@ -71,7 +78,8 @@ agc/
 ├── configs/
 │   └── default_agc.yaml      # 默认超参数配置
 ├── models/
-│   ├── agc_module.py         # AGCModel 网络主体（Q-Former 流水线）
+│   ├── agc_module.py         # AGCModel 网络主体（时间编码 + Q-Former 流水线）
+│   ├── temporal.py           # 时间编码模块（可学习嵌入 / 时间 Transformer）
 │   ├── clip_encoder.py       # 冻结 CLIP 文本编码器
 │   └── losses.py             # MaxSim / InfoNCE / 注意力多样性损失
 ├── data/
@@ -178,7 +186,9 @@ cd agc/
 python data/extract_features.py --config configs/default_agc.yaml --device cuda
 ```
 
-**输出**：每个视频生成一个 `<video_id>.pt` 文件，形状为 `(n, 512)`（`n = num_frames × 50`，50 = 1 CLS + 49 patches）。
+**输出**：每个视频生成一个 `<video_id>.pt` 文件，形状为 `(F, 50, 512)`（`F = num_frames`，50 = 1 CLS + 49 patches）。保留帧结构以支持时间编码。
+
+> **旧版兼容**：旧版特征格式 `(n, 512)`（`n = F*50` 打平）可自动检测并转换，无需重新提取。但建议重新运行提取以获得标准三维格式。
 
 **配置路径**（`configs/default_agc.yaml`）：
 
@@ -285,6 +295,7 @@ python hpsearch.py --config configs/default_agc.yaml --device cuda
 | `training.lr` | `[3e-5, 5e-5, 1e-4]` | 学习率 |
 | `loss.label_smoothing` | `[0.0, 0.1]` | 标签平滑 |
 | `agc.num_pseudo_queries` | `[16, 32]` | 伪查询数量 |
+| `agc.temporal_encoding` | `["none", "learnable", "seqTransf"]` | 时间编码方式 |
 
 搜索结果保存至 `logs/hpsearch_<timestamp>.json`，按 val R@1 排序。
 
@@ -322,6 +333,11 @@ agc:
   num_heads: 8              # 多头注意力头数
   ffn_dim: 2048             # FFN 隐层维度
   dropout: 0.1
+  temporal_encoding: "learnable"  # 时间编码: "none" | "learnable" | "seqTransf"
+  max_frames: 12                  # 最大帧数
+  temporal_transformer_layers: 2  # seqTransf 层数 (仅 seqTransf 模式)
+  temporal_transformer_heads: 8   # seqTransf 注意力头数
+  temporal_transformer_ffn_dim: 2048  # seqTransf FFN 维度
 
 loss:
   temperature_init: 0.07    # logit_scale 初始温度
@@ -376,6 +392,8 @@ monitor:
 ## 注意事项
 
 - **CLIP 特征路径**：`configs/default_agc.yaml` 中 `data.frame_feat_dir` 必须指向已提取完毕的特征目录，否则训练启动即报错。
+- **特征格式**：新版特征格式为 `(F, 50, 512)` 三维张量，保留帧结构信息。旧版 `(n, 512)` 格式可自动兼容（加载时自动 reshape），但建议重新提取。
+- **时间编码**：默认启用 `learnable` 可学习时间嵌入。可通过 `--overrides 'agc.temporal_encoding=seqTransf'` 切换为时间 Transformer，或 `agc.temporal_encoding=none` 关闭时间编码进行消融实验。
 - **本地模型**：`clip_encoder.py` 和 `extract_features.py` 均使用 `local_files_only=True`，需确保 CLIP 模型已缓存到本地（见[CLIP 模型下载](#clip-模型下载)）。
 - **AMP 精度**：默认开启 `fp16: true`，适用于 NVIDIA GPU（CUDA >= 11.0）。CPU 运行请在配置或 `--overrides` 中设置 `training.fp16=false`。
 - **`--overrides` 语法**：多个参数用分号 `;` 分隔，键路径用点号 `.` 表示层级，例如 `'agc.num_pseudo_queries=16;training.lr=3e-5'`。

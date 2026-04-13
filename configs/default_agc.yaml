@@ -23,6 +23,13 @@ agc:
   ffn_dim: 2048
   dropout: 0.1
   pool_type: "attention"
+  # 时间编码: "none" | "learnable" | "seqTransf"
+  temporal_encoding: "learnable"
+  max_frames: 12
+  # 以下仅 temporal_encoding=seqTransf 时生效
+  temporal_transformer_layers: 2
+  temporal_transformer_heads: 8
+  temporal_transformer_ffn_dim: 2048
 
 loss:
   temperature_init: 0.07

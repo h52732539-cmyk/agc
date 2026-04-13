@@ -33,6 +33,7 @@ SEARCH_SPACE = {
     "training.lr":          [3e-5, 5e-5, 1e-4],
     "loss.label_smoothing": [0.0, 0.1],
     "agc.num_pseudo_queries": [16, 32],
+    "agc.temporal_encoding": ["none", "learnable", "seqTransf"],
 }
 
 # 互斥 / 条件约束: 减少无效组合
@@ -86,6 +87,7 @@ def combo_to_name(combo: dict) -> str:
         "training.lr": "lr",
         "loss.label_smoothing": "ls",
         "agc.num_pseudo_queries": "npq",
+        "agc.temporal_encoding": "te",
     }
     for k in sorted(combo.keys()):
         sk = short_keys.get(k, k.split(".")[-1])

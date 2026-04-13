@@ -24,6 +24,7 @@ sys.path.insert(0, str(AGC_DIR))
 from models.clip_encoder import CLIPTextEncoder
 from models.agc_module import AGCModel
 from models.losses import max_sim_scores
+from data.dataset import _load_features
 from failure_analysis import run_failure_analysis
 
 logger = logging.getLogger("agc_eval")
@@ -96,19 +97,24 @@ def precompute_video_representations(model, video_ids, frame_feat_dir, device, b
         batch_vids = valid_vids[start:start + batch_size]
         feats = []
         for vid in batch_vids:
-            f = torch.load(feat_dir / f"{vid}.pt", weights_only=True).float()
+            f = _load_features(str(feat_dir / f"{vid}.pt"))  # (F, P, h)
             feats.append(f)
 
-        # 对齐长度
-        max_n = max(f.size(0) for f in feats)
-        h = feats[0].size(1)
+        # 对齐帧数
+        max_F = max(f.size(0) for f in feats)
+        P = feats[0].size(1)
+        h = feats[0].size(2)
         B = len(feats)
-        padded = torch.zeros(B, max_n, h)
+        padded = torch.zeros(B, max_F, P, h)
+        frame_mask = torch.zeros(B, max_F)
         for i, f in enumerate(feats):
-            padded[i, :f.size(0)] = f
+            nf = f.size(0)
+            padded[i, :nf] = f
+            frame_mask[i, :nf] = 1.0
         padded = padded.to(device)
+        frame_mask = frame_mask.to(device)
 
-        c, aux = model(padded)  # (B, m, h)
+        c, aux = model(padded, frame_mask=frame_mask)  # (B, m, h)
         for i, vid in enumerate(batch_vids):
             all_c[vid] = c[i].cpu()
 
@@ -206,6 +212,14 @@ def main():
 
     agc_cfg = saved_cfg["agc"]
     loss_cfg = saved_cfg["loss"]
+    temporal_cfg = {
+        "feature_dim": saved_cfg["encoder"]["feature_dim"],
+        "max_frames": agc_cfg.get("max_frames", 12),
+        "temporal_transformer_layers": agc_cfg.get("temporal_transformer_layers", 2),
+        "temporal_transformer_heads": agc_cfg.get("temporal_transformer_heads", 8),
+        "temporal_transformer_ffn_dim": agc_cfg.get("temporal_transformer_ffn_dim", 2048),
+        "dropout": agc_cfg["dropout"],
+    }
     model = AGCModel(
         feature_dim=saved_cfg["encoder"]["feature_dim"],
         num_pseudo_queries=agc_cfg["num_pseudo_queries"],
@@ -215,6 +229,8 @@ def main():
         dropout=agc_cfg["dropout"],
         pool_type=agc_cfg["pool_type"],
         temperature_init=loss_cfg["temperature_init"],
+        temporal_encoding=agc_cfg.get("temporal_encoding", "none"),
+        temporal_cfg=temporal_cfg,
     ).to(device)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
