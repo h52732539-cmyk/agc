@@ -274,6 +274,37 @@ def main():
             logger_fn=logger.info,
         )
 
+    # ── 随机抽样 100 条 Top-10 分数展示 ──
+    sample_n = min(100, len(query_vid_map))
+    rng = np.random.default_rng(42)
+    sampled_indices = rng.choice(len(query_vid_map), size=sample_n, replace=False)
+    vid_to_idx = {v: i for i, v in enumerate(valid_vids)}
+
+    logger.info(f"\n{'='*60}")
+    logger.info(f"  随机抽样 {sample_n} 条查询的 Top-10 分数（[GT] 标注真实视频）")
+    logger.info(f"{'='*60}")
+    for q_pos, q_idx in enumerate(sampled_indices):
+        gt_vid = query_vid_map[q_idx]
+        row = all_scores[q_idx]
+        top10_vals, top10_pos = torch.topk(row, k=min(10, len(valid_vids)))
+        top10_vids = [valid_vids[p.item()] for p in top10_pos]
+        top10_scores = top10_vals.tolist()
+        gt_rank_in_top10 = next(
+            (rank + 1 for rank, v in enumerate(top10_vids) if v == gt_vid), None
+        )
+        header = f"Q#{q_pos+1:03d} (idx={q_idx})  GT={gt_vid}"
+        if gt_rank_in_top10:
+            header += f"  [GT 在 Top10 第{gt_rank_in_top10}位]"
+        else:
+            gt_idx = vid_to_idx[gt_vid]
+            gt_score = row[gt_idx].item()
+            header += f"  [GT 不在 Top10, score={gt_score:.4f}]"
+        logger.info(header)
+        for rank, (vid, score) in enumerate(zip(top10_vids, top10_scores), 1):
+            tag = " [GT]" if vid == gt_vid else ""
+            logger.info(f"    #{rank:2d}  {vid:12s}  score={score:.4f}{tag}")
+    logger.info(f"{'='*60}\n")
+
     # 保存结果
     result_path = log_dir / f"eval_{args.split}_{timestamp}.json"
     result_data = {"metrics": metrics, "config": cfg}
