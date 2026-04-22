@@ -4,6 +4,10 @@
 
 set -euo pipefail
 
+# ====================== 修改1：设置脚本自身进程名为 agc ======================
+printf "agc" > /proc/self/comm
+# ==========================================================================
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 
@@ -11,7 +15,8 @@ LEARNABLE_NAME="learnable_${TIMESTAMP}"
 SEQTRANSF_NAME="seqTransf_${TIMESTAMP}"
 
 echo "[$(date '+%H:%M:%S')] 启动 learnable  (run_name=${LEARNABLE_NAME})"
-python "${SCRIPT_DIR}/train.py" \
+# ====================== 修改2：给Python进程指定名称 agc ======================
+exec -a agc python "${SCRIPT_DIR}/train.py" \
     --config "${SCRIPT_DIR}/configs/default_agc.yaml" \
     --run_name "${LEARNABLE_NAME}" \
     --overrides "agc.temporal_encoding=learnable" \
@@ -19,7 +24,8 @@ python "${SCRIPT_DIR}/train.py" \
 PID_LEARNABLE=$!
 
 echo "[$(date '+%H:%M:%S')] 启动 seqTransf (run_name=${SEQTRANSF_NAME})"
-python "${SCRIPT_DIR}/train.py" \
+# ====================== 修改2：给Python进程指定名称 agc ======================
+exec -a agc python "${SCRIPT_DIR}/train.py" \
     --config "${SCRIPT_DIR}/configs/default_agc.yaml" \
     --run_name "${SEQTRANSF_NAME}" \
     --overrides "agc.temporal_encoding=seqTransf" \
